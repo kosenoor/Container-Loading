@@ -4,6 +4,9 @@
 <meta charset="UTF-8">
 <title>INTERPLAST COMPANY LIMITED - CONTAINER LOADING SYSTEM</title>
 
+<!-- Excel library -->
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
 <style>
 body { font-family: Arial, sans-serif; margin:0; padding:0; background: linear-gradient(to bottom, #87CEFA, #00BFFF); }
 .header { display:flex; align-items:center; justify-content:center; background-color: rgba(0,0,128,0.7); color:white; padding:20px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); position: relative;}
@@ -33,7 +36,6 @@ canvas { border:2px solid #000; background: #fff; display:block; }
 .clearfix::after { content: ""; clear: both; display: table; }
 .master-actions { margin-left:8px; }
 
-/* Master list modal */
 #masterModal { display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); z-index:1000; }
 #masterModalContent { background:white; margin:50px auto; padding:20px; width:500px; max-height:70%; overflow-y:auto; border-radius:10px; box-shadow:0 4px 12px rgba(0,0,0,0.3); }
 #masterModalContent h3 { margin-top:0; }
@@ -90,6 +92,9 @@ canvas { border:2px solid #000; background: #fff; display:block; }
         <div class="left">
             <button type="button" id="addRowBtn">Add Row</button>
             <button type="button" id="exportCSVBtn">Export Pallets CSV</button>
+            <!-- Excel import file control + button -->
+            <input type="file" id="excelInput" accept=".xlsx,.xls,.csv" style="display:inline-block; margin-left:8px;">
+            <button type="button" id="importExcelBtn">Import Excel</button>
         </div>
         <div class="right master-actions">
             <button type="button" id="loadMasterBtn">Load Master List</button>
@@ -136,10 +141,12 @@ canvas { border:2px solid #000; background: #fff; display:block; }
         <tbody id="missingPalletsBody"></tbody>
     </table>
     <div class="controls">
-        <button type="button" id="retryPackingBtn">Retry Packing</button>
+      <button type="button" id="retryPackingBtn">Retry Packing</button>   
         <div class="small">Click retry to move missing pallets back to main table for re-packing.</div>
     </div>
 </div>
+
+
 
 <div class="drawing" id="drawingContainer"></div>
 <div class="footer">Developed by Noorul Haq</div>
@@ -247,13 +254,23 @@ function split_free_both(box, item){
 /* ---------- packJS: faithful translation of Python pack() ---------- */
 /* containers: array of {id,l,w,h,qty,type}
    pallets: array of {id,l,w,h,q}   (millimetres)
+
+   NOTE: missed returned as { pid: { qty, l, w, h } } to preserve dimensions for UI.
 */
 function packJS(containers, pallets){
   const loaded = []; // list of LoadedItem
-  // missed as pid->qty
+  // missed as pid -> { qty, l, w, h }
   const missed = {};
-  pallets.forEach(p => missed[p.id] = (missed[p.id] || 0) + (p.q || 0));
-  let total_left = Object.values(missed).reduce((s,v)=>s+v,0);
+  pallets.forEach(p => {
+    const pid = p.id;
+    if (!missed[pid]) missed[pid] = { qty: 0, l: p.l, w: p.w, h: p.h };
+    missed[pid].qty += (p.q || 0);
+    // Keep dims if provided (don't overwrite with 0)
+    if ((!missed[pid].l || missed[pid].l === 0) && p.l) missed[pid].l = p.l;
+    if ((!missed[pid].w || missed[pid].w === 0) && p.w) missed[pid].w = p.w;
+    if ((!missed[pid].h || missed[pid].h === 0) && p.h) missed[pid].h = p.h;
+  });
+  let total_left = Object.values(missed).reduce((s,v)=>s+v.qty,0);
 
   // sort pallets by volume desc, but keep objects
   const pallets_sorted = [...pallets].sort((a,b) => -(a.l*a.w*a.h - b.l*b.w*b.h));
@@ -288,7 +305,8 @@ function packJS(containers, pallets){
         // iterate pallets_sorted
         for (let pal of pallets_sorted){
           const pid = pal.id;
-          const req = missed[pid] || 0;
+          const reqObj = missed[pid] || { qty: 0 };
+          const req = reqObj.qty || 0;
           if (req <= 0) continue;
           const orientations = unique_orientations(pal); // yields [l,w,h] permutations
           for (let o of orientations){
@@ -318,7 +336,9 @@ function packJS(containers, pallets){
           }
           // place it
           loaded.push(candidate);
-          missed[pid] = (missed[pid] || 0) - stacks;
+          // decrement missed
+          if (!missed[pid]) missed[pid] = { qty: 0, l: l, w: w, h: h };
+          missed[pid].qty = (missed[pid].qty || 0) - stacks;
           total_left -= stacks;
           // remove free box and add splits
           free.splice(i,1);
@@ -338,9 +358,11 @@ function packJS(containers, pallets){
   } // end container_instances loop
 
   // sanitize missed quantities (ensure non-negative)
-  for (let k in missed) if (missed[k] <= 0) delete missed[k];
+  for (let k in missed) {
+    if (!missed[k] || (missed[k].qty <= 0)) delete missed[k];
+  }
 
-  return { loaded, missed }; // missed is an object mapping pid->qty left
+  return { loaded, missed }; // missed is an object mapping pid-> { qty, l, w, h }
 }
 
 /* ---------- drawContainers: 2D top-view like Python draw_2d_all ---------- */
@@ -581,7 +603,7 @@ function exportPalletsCSV(){
   URL.revokeObjectURL(url);
 }
 
-/* ---------- Display missing pallets (object mapping pid->qty) ---------- */
+/* ---------- Display missing pallets (object mapping pid->{qty,l,w,h}) ---------- */
 function displayMissingPallets(missedObj){
   const cont = document.getElementById("missingPalletsContainer");
   const body = document.getElementById("missingPalletsBody");
@@ -590,26 +612,33 @@ function displayMissingPallets(missedObj){
   if (!keys.length){ cont.style.display = "none"; return; }
   cont.style.display = "block";
   keys.forEach(pid => {
-    const qty = missedObj[pid];
+    const entry = missedObj[pid];
+    const qty = entry.qty || 0;
+    const l = entry.l || "-";
+    const w = entry.w || "-";
+    const h = entry.h || "-";
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${pid}</td><td>-</td><td>-</td><td>-</td><td>${qty}</td>
+    tr.innerHTML = `<td>${pid}</td><td>${l}</td><td>${w}</td><td>${h}</td><td>${qty}</td>
       <td><button type="button" class="move-back">Move back</button></td>`;
     tr.querySelector(".move-back").onclick = () => {
       // move one qty back to main table
-      // add row with this pallet and qty
       const table = document.getElementById("pallet-body");
       const row = table.insertRow(-1);
       row.innerHTML = `<td><input type="text" name="pallet_id[]" value="${escapeHtml(pid)}"></td>
-        <td><input type="number" name="length[]" step="0.01"></td>
-        <td><input type="number" name="width[]" step="0.01"></td>
-        <td><input type="number" name="height[]" step="0.01"></td>
+        <td><input type="number" name="length[]" step="0.01" value="${escapeHtml(l!=="-"?l:"")}"></td>
+        <td><input type="number" name="width[]" step="0.01" value="${escapeHtml(w!=="-"?w:"")}"></td>
+        <td><input type="number" name="height[]" step="0.01" value="${escapeHtml(h!=="-"?h:"")}"></td>
         <td><input type="number" name="quantity[]" value="1" min="1"></td>
         <td><button type="button" class="remove-row">Remove</button></td>`;
       row.querySelector(".remove-row").onclick = () => row.remove();
-      // decrement display qty
-      missedObj[pid] -= 1;
-      if (missedObj[pid] <= 0){ delete missedObj[pid]; tr.remove(); }
-      else tr.cells[4].textContent = missedObj[pid];
+      // decrement display qty in the missedObj
+      missedObj[pid].qty -= 1;
+      if (missedObj[pid].qty <= 0){
+        delete missedObj[pid];
+        tr.remove();
+      } else {
+        tr.cells[4].textContent = missedObj[pid].qty;
+      }
     };
     body.appendChild(tr);
   });
@@ -629,7 +658,7 @@ function displaySummary(loaded, missed){
     const ids = loadedMap[cid].map(x => `${x.pallet_id}${x.qty_in_stack>1?` x${x.qty_in_stack}`:""}`);
     return `<div><strong>${cid}</strong>: ${ids.join(", ") || "No pallets"}</div>`;
   }).join("");
-  const missedHtml = Object.keys(missed).length ? Object.keys(missed).map(k=>`<div>${k} (${missed[k]})</div>`).join("") : "<div>None</div>";
+  const missedHtml = Object.keys(missed).length ? Object.keys(missed).map(k=>`<div>${k} (${missed[k].qty}) — ${missed[k].l || "-"}×${missed[k].w || "-"}×${missed[k].h || "-"}</div>`).join("") : "<div>None</div>";
   sc.innerHTML = `<h4>Loaded Containers:</h4>${loadedHtml}<h4>Missing Pallets:</h4>${missedHtml}`;
 }
 
@@ -649,7 +678,7 @@ function runPackingLogic(){
 
   const pallets = [];
   document.querySelectorAll("#pallet-body tr").forEach(tr => {
-    const id = tr.querySelector('input[name="pallet_id[]"]').value || "";
+    const id = (tr.querySelector('input[name="pallet_id[]"]').value || "").toString().trim();
     const l = parseFloat(tr.querySelector('input[name="length[]"]').value) || 0;
     const w = parseFloat(tr.querySelector('input[name="width[]"]').value) || 0;
     const h = parseFloat(tr.querySelector('input[name="height[]"]').value) || 0;
@@ -694,12 +723,16 @@ function retryPacking(){
   const missed = window._lastPacking.missed || {};
   const table = document.getElementById("pallet-body");
   Object.keys(missed).forEach(pid => {
-    const qty = missed[pid];
+    const entry = missed[pid];
+    const qty = entry.qty || 0;
+    const l = entry.l || "";
+    const w = entry.w || "";
+    const h = entry.h || "";
     const row = table.insertRow(-1);
     row.innerHTML = `<td><input type="text" name="pallet_id[]" value="${escapeHtml(pid)}"></td>
-      <td><input type="number" name="length[]" step="0.01"></td>
-      <td><input type="number" name="width[]" step="0.01"></td>
-      <td><input type="number" name="height[]" step="0.01"></td>
+      <td><input type="number" name="length[]" step="0.01" value="${escapeHtml(l)}"></td>
+      <td><input type="number" name="width[]" step="0.01" value="${escapeHtml(w)}"></td>
+      <td><input type="number" name="height[]" step="0.01" value="${escapeHtml(h)}"></td>
       <td><input type="number" name="quantity[]" value="${qty}" min="1"></td>
       <td><button type="button" class="remove-row">Remove</button></td>`;
     row.querySelector(".remove-row").onclick = () => row.remove();
@@ -729,6 +762,120 @@ function clearAll(){
   window._lastPacking = null;
 }
 
+/* ---------- Excel import (append) with duplicate detection ---------- */
+function importExcelFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = function(e) {
+      let data = e.target.result;
+      let workbook;
+      try {
+        // try reading as array (xlsx)
+        const arr = new Uint8Array(data);
+        workbook = XLSX.read(arr, { type: 'array' });
+      } catch (err) {
+        try {
+          // fallback: read as binary string
+          workbook = XLSX.read(data, { type: 'binary' });
+        } catch (err2) {
+          return reject(err2);
+        }
+      }
+      const sheetName = workbook.SheetNames[0];
+      const sheet = workbook.Sheets[sheetName];
+      const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+      resolve(rows);
+    };
+    reader.onerror = reject;
+    // read as arrayBuffer for modern browsers
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+async function importExcel() {
+  const inp = document.getElementById("excelInput");
+  if (!inp || !inp.files || inp.files.length === 0) return alert("Please choose an Excel file to import.");
+  const file = inp.files[0];
+  let rows;
+  try {
+    rows = await importExcelFile(file);
+  } catch (err) {
+    console.error(err);
+    return alert("Failed to read Excel file. Check console for details.");
+  }
+  if (!rows || rows.length === 0) return alert("No data found in the Excel file.");
+
+  // Normalize headers: try to detect header row (first non-empty row)
+  let headerRow = rows[0].map(h => (h||"").toString().trim().toLowerCase());
+  let startIndex = 1;
+  // If header doesn't look like headers (no 'id' or 'pallet'), still proceed assuming first row is headerless data starting at 0
+  const possibleHeaders = ['pallet','palletid','id','pallet id','palletid','length','l','width','w','height','h','qty','quantity'];
+  const hasHeader = headerRow.some(h => possibleHeaders.some(ph => h.includes(ph)));
+  if (!hasHeader) {
+    // treat all rows as data
+    headerRow = ["palletid","length","width","height","quantity"];
+    startIndex = 0;
+  }
+
+  const palletTable = document.getElementById("pallet-body");
+  const existing = new Set(Array.from(palletTable.querySelectorAll('input[name="pallet_id[]"]')).map(i => (i.value||"").toString().trim().toLowerCase()).filter(Boolean));
+  const skipped = [];
+  let added = 0;
+
+  for (let i = startIndex; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || r.length === 0) continue;
+    // Map columns using headerRow
+    // find pallet id column index
+    const rowObj = {};
+    for (let c = 0; c < r.length; c++) {
+      const key = headerRow[c] ? headerRow[c].toString().trim() : `col${c}`;
+      rowObj[key] = r[c];
+    }
+
+    // Accept several header names
+    const idCandidates = ['palletid','pallet id','id','pallet'];
+    let id = "";
+    for (const k of idCandidates){
+      if (rowObj[k] !== undefined) { id = (rowObj[k]||"").toString().trim(); break; }
+    }
+    if (!id) {
+      // fallback to first column
+      id = (r[0]||"").toString().trim();
+    }
+    if (!id) continue;
+
+    const l = Number(rowObj['length'] ?? rowObj['l'] ?? r[1] ?? "") || "";
+    const w = Number(rowObj['width'] ?? rowObj['w'] ?? r[2] ?? "") || "";
+    const h = Number(rowObj['height'] ?? rowObj['h'] ?? r[3] ?? "") || "";
+    const q = parseInt(rowObj['quantity'] ?? rowObj['qty'] ?? r[4] ?? 1, 10) || 1;
+
+    if (existing.has(id.toLowerCase())) {
+      skipped.push(id);
+      continue;
+    }
+
+    // append to table
+    const newRow = palletTable.insertRow(-1);
+    newRow.innerHTML = `<td><input type="text" name="pallet_id[]" value="${escapeHtml(id)}"></td>
+      <td><input type="number" name="length[]" step="0.01" value="${escapeHtml(l)}"></td>
+      <td><input type="number" name="width[]" step="0.01" value="${escapeHtml(w)}"></td>
+      <td><input type="number" name="height[]" step="0.01" value="${escapeHtml(h)}"></td>
+      <td><input type="number" name="quantity[]" value="${escapeHtml(q)}" min="1"></td>
+      <td><button type="button" class="remove-row">Remove</button></td>`;
+    newRow.querySelector(".remove-row").onclick = () => newRow.remove();
+    // update existing set
+    existing.add(id.toLowerCase());
+    added += 1;
+  }
+
+  let msg = `Imported ${added} rows.`;
+  if (skipped.length) msg += ` Skipped duplicates: ${skipped.join(", ")}.`;
+  alert(msg);
+  // clear file input
+  inp.value = "";
+}
+
 /* ---------- attach event handlers ---------- */
 window.addEventListener("DOMContentLoaded", () => {
   document.getElementById("loadMasterBtn").onclick = loadMasterListPicker;
@@ -738,6 +885,7 @@ window.addEventListener("DOMContentLoaded", () => {
   document.getElementById("viewSummaryBtn").onclick = () => document.getElementById("summarySection").scrollIntoView({ behavior: "smooth" });
   document.getElementById("retryPackingBtn").onclick = retryPacking;
   document.getElementById("clearAllBtn").onclick = clearAll;
+  document.getElementById("importExcelBtn").onclick = importExcel;
 
   // make initial remove button work for initial row
   document.querySelectorAll(".remove-row").forEach(btn => btn.onclick = (e) => e.target.closest("tr").remove());
